@@ -13,7 +13,6 @@ Developing a computational framework for anatomical feature correspondence, came
 - Establish robust anatomical feature correspondence across endoscopic observations.
 - Incorporate preoperative CT geometry as an anatomical prior for endoscopic localization.
 - Investigate geometric and temporal consistency between observed and predicted anatomical features.
-- Develop toward CT-informed SLAM and intraoperative surface reconstruction.
 
 ## Current Implementation
 
