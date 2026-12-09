@@ -1,4 +1,4 @@
-"""Exploratory CT-to-endoscopic contour correspondence."""
+"""Tracking-guided CT-to-endoscopic contour correspondence."""
 
 from pathlib import Path
 
@@ -9,7 +9,11 @@ import matplotlib.pyplot as plt
 
 from scipy.ndimage import binary_erosion
 
-from src.dataset import get_image_paths, load_image
+from src.dataset import (
+    get_image_paths,
+    load_image,
+    get_timestamp
+)
 
 from src.features import (
     compute_gradients,
@@ -23,7 +27,18 @@ from src.correspondence import (
     match_contours
 )
 
-from config import FOV_CENTER, FOV_RADIUS, FOV_MARGIN
+from src.pose_loader import (
+    load_poses,
+    interpolate_pose
+)
+
+from config import (
+    FOV_CENTER,
+    FOV_RADIUS,
+    FOV_MARGIN,
+    ENDOSCOPE_POSE_DIR,
+    ANATOMY_POSE_DIR
+)
 
 
 def main():
@@ -31,33 +46,37 @@ def main():
     sequence = "Left1End"
     frame_index = 34270
 
-    # ----------------------------------------
+    # Camera parameters
+    fx = 748.07
+    fy = 745.71
+
+    # Correspondence parameters
+    max_match_distance = 15
+    depth_gradient_threshold = 1.0
+
+    # ========================================
     # 1. Load CT mesh and endoscopic image
-    # ----------------------------------------
+    # ========================================
 
     mesh = pv.read("outputs/meshes/ct_refined.vtp")
 
     paths = get_image_paths(sequence)
-    image = load_image(paths[frame_index])
+
+    image_path = paths[frame_index]
+    image = load_image(image_path)
+
+    timestamp = get_timestamp(image_path)
 
     H, W = image.shape[:2]
 
+    print("Frame:", frame_index + 1)
+    print("Timestamp:", timestamp)
     print("Mesh triangles:", mesh.n_cells)
     print("Image dimensions:", W, H)
 
-    # ----------------------------------------
-    # 2. Extract observed endoscopic edges
-    # ----------------------------------------
-
-    Ix, Iy = compute_gradients(image)
-
-    Mxx, Myy, Mxy = compute_structure_tensor(
-        Ix, Iy, sigma=2.0
-    )
-
-    strength, coherence, orientation = (
-        compute_edge_response(Mxx, Myy, Mxy)
-    )
+    # ========================================
+    # 2. Construct endoscopic FOV mask
+    # ========================================
 
     y, x = np.ogrid[:H, :W]
 
@@ -65,11 +84,29 @@ def main():
     radius = FOV_RADIUS - FOV_MARGIN
 
     fov_mask = (
-        (x - cx)**2 + (y - cy)**2 <= radius**2
+        (x - cx)**2
+        + (y - cy)**2
+        <= radius**2
+    )
+
+    # ========================================
+    # 3. Extract observed endoscopic edges
+    # ========================================
+
+    Ix, Iy = compute_gradients(image)
+
+    Mxx, Myy, Mxy = compute_structure_tensor(
+        Ix, Iy,
+        sigma=2.0
+    )
+
+    strength, coherence, orientation = (
+        compute_edge_response(Mxx, Myy, Mxy)
     )
 
     threshold = np.percentile(
-        strength[fov_mask], 90
+        strength[fov_mask],
+        90
     )
 
     video_edges = (
@@ -78,50 +115,85 @@ def main():
         & fov_mask
     )
 
+    if not video_edges.any():
+        print("No observed video edges.")
+        return
+
     distance_field, nearest_indices = (
         compute_distance_field(video_edges)
     )
 
-    # ----------------------------------------
-    # 3. Manually position virtual camera
-    # ----------------------------------------
+    # ========================================
+    # 4. Load synchronized tracking poses
+    # ========================================
 
-    plotter = pv.Plotter(
-        window_size=(W, H)
+    camera_data = load_poses(
+        ENDOSCOPE_POSE_DIR / f"{sequence}.txt"
     )
 
-    plotter.add_mesh(
-        mesh,
-        color="ivory",
-        smooth_shading=True
+    anatomy_data = load_poses(
+        ANATOMY_POSE_DIR / f"{sequence}_anatomy.txt"
     )
 
-    # Approximate vertical field of view
-    fy = 745.71
+    T_ot_camera = interpolate_pose(
+        timestamp,
+        *camera_data
+    )
 
+    T_ot_anatomy = interpolate_pose(
+        timestamp,
+        *anatomy_data
+    )
+
+    # ========================================
+    # 5. Calculate camera pose in CT coordinates
+    # ========================================
+
+    # Working hypothesis:
+    # Anatomy tracking poses incorporate
+    # the CT registration transformation.
+
+    T_ct_camera = (
+        np.linalg.inv(T_ot_anatomy)
+        @ T_ot_camera
+    )
+
+    position = T_ct_camera[:3, 3]
+    R = T_ct_camera[:3, :3]
+
+    # Camera viewing direction
+    forward = R[:, 2]
+
+    # OpenCV camera Y points down;
+    # PyVista requires an upward direction.
+    up = -R[:, 1]
+
+    camera = [
+        position,
+        position + 50 * forward,
+        up
+    ]
+
+    print("\nCandidate camera-to-CT transform:")
+    print(T_ct_camera)
+
+    print("\nCamera position (mm):")
+    print(position)
+
+    print("\nCamera viewing direction:")
+    print(forward)
+
+    # Approximate centered pinhole camera
     vertical_fov = np.degrees(
         2 * np.arctan(H / (2 * fy))
     )
 
-    plotter.camera.view_angle = vertical_fov
+    print("\nVertical FOV (degrees):")
+    print(vertical_fov)
 
-    plotter.add_text(
-        "Position camera near anatomy. Press Q when ready.",
-        font_size=12
-    )
-
-    plotter.show(auto_close=False)
-
-    camera = plotter.camera_position
-
-    print("\nSelected virtual camera:")
-    print(camera)
-
-    plotter.close()
-
-    # ----------------------------------------
-    # 4. Render CT from selected viewpoint
-    # ----------------------------------------
+    # ========================================
+    # 6. Render visible CT anatomy
+    # ========================================
 
     renderer = pv.Plotter(
         off_screen=True,
@@ -134,30 +206,82 @@ def main():
         smooth_shading=True
     )
 
+    renderer.set_background("black")
+
     renderer.camera_position = camera
+
+    renderer.camera.parallel_projection = False
+
     renderer.camera.view_angle = vertical_fov
+
+    renderer.camera.clipping_range = (
+        0.1, 2000
+    )
 
     renderer.show(auto_close=False)
 
     rendered = renderer.screenshot()
 
     depth = renderer.get_image_depth(
-        fill_value=np.nan
+        fill_value=np.nan,
+        reset_camera_clipping_range=False
     )
 
     renderer.close()
 
-    # PyVista returns negative camera depth
+    # PyVista uses negative camera depth
     depth = -depth
 
-    # ----------------------------------------
-    # 5. Extract geometric contours
-    # ----------------------------------------
+    visible = (
+        np.isfinite(depth)
+        & (depth > 0)
+    )
 
-    visible = np.isfinite(depth)
+    if not visible.any():
+        print("No visible CT geometry.")
+        return
+
+    # Restrict rendered image to endoscopic FOV
+    rendered[~fov_mask] = 0
+
+    visible_fov = visible & fov_mask
+
+    if not visible_fov.any():
+        print("No visible geometry inside FOV.")
+        return
+
+    valid_depths = depth[visible_fov]
+
+    print("\nDEPTH STATISTICS")
+
+    print(
+        "Minimum depth (mm):",
+        np.min(valid_depths)
+    )
+
+    print(
+        "Median depth (mm):",
+        np.median(valid_depths)
+    )
+
+    print(
+        "Maximum depth (mm):",
+        np.max(valid_depths)
+    )
+
+    print(
+        "Visible FOV coverage (%):",
+        100 * visible_fov.sum() / fov_mask.sum()
+    )
+
+    # ========================================
+    # 7. Extract geometric CT contours
+    # ========================================
 
     safe_depth = np.where(
-        visible, depth, 0
+        visible,
+        depth,
+        0
     )
 
     dz_du = cv2.Sobel(
@@ -180,14 +304,18 @@ def main():
         dz_du**2 + dz_dv**2
     )
 
-    interior = binary_erosion(visible)
+    interior = binary_erosion(
+        visible,
+        structure=np.ones((3, 3))
+    )
 
-    # Boundaries between anatomy and background
+    # Boundaries between visible geometry
+    # and empty background
     silhouette = visible & ~interior
 
-    # Internal depth discontinuities
+    # Depth discontinuities within geometry
     depth_edges = (
-        (depth_gradient > 1.0)
+        (depth_gradient > depth_gradient_threshold)
         & interior
     )
 
@@ -196,9 +324,9 @@ def main():
         & fov_mask
     )
 
-    # ----------------------------------------
-    # 6. Calculate correspondences
-    # ----------------------------------------
+    # ========================================
+    # 8. Find contour correspondences
+    # ========================================
 
     ys, xs = np.nonzero(ct_edges)
 
@@ -207,92 +335,163 @@ def main():
     ).astype(float)
 
     if len(projected_points) == 0:
-        print("No visible CT contours inside FOV.")
+        print("No CT contours inside FOV.")
         return
 
     matches, errors, accepted = match_contours(
         projected_points,
         distance_field,
         nearest_indices,
-        max_distance=15
+        max_distance=max_match_distance
     )
 
-    # ----------------------------------------
-    # 7. Quantitative results
-    # ----------------------------------------
+    # ========================================
+    # 9. Quantitative results
+    # ========================================
 
     print("\nCORRESPONDENCE RESULTS")
 
-    print("CT contour points:", len(projected_points))
-    print("Accepted matches:", accepted.sum())
-
     print(
-        "Match rate:",
-        accepted.mean() * 100,
-        "%"
+        "Observed video edge pixels:",
+        video_edges.sum()
     )
 
     print(
-        "Mean distance (all):",
-        errors.mean(),
-        "pixels"
+        "Predicted CT edge pixels:",
+        len(projected_points)
+    )
+
+    print(
+        "Accepted matches:",
+        accepted.sum()
+    )
+
+    print(
+        "Match rate (%):",
+        100 * accepted.mean()
+    )
+
+    print(
+        "Mean distance, all points (px):",
+        errors.mean()
+    )
+
+    print(
+        "Median distance, all points (px):",
+        np.median(errors)
+    )
+
+    print(
+        "RMS distance, all points (px):",
+        np.sqrt(np.mean(errors**2))
     )
 
     if accepted.any():
 
         print(
-            "Mean accepted distance:",
-            errors[accepted].mean(),
-            "pixels"
+            "Mean accepted distance (px):",
+            errors[accepted].mean()
         )
 
         print(
-            "RMS accepted distance:",
+            "RMS accepted distance (px):",
             np.sqrt(
                 np.mean(errors[accepted]**2)
-            ),
-            "pixels"
+            )
         )
 
-    # ----------------------------------------
-    # 8. Visualize results
-    # ----------------------------------------
+    # ========================================
+    # 10. Generate correspondence overlay
+    # ========================================
 
     overlay = image.copy()
 
-    # Cyan: observed video contours
+    # Cyan: observed video edges
     overlay[video_edges] = [0, 255, 255]
 
     # Green: predicted CT contours
     overlay[ct_edges] = [0, 255, 0]
 
+    # Yellow: overlapping edge pixels
+    overlay[video_edges & ct_edges] = [
+        255, 255, 0
+    ]
+
+    # Mask depth map outside effective FOV
+    display_depth = np.where(
+        visible_fov,
+        depth,
+        np.nan
+    )
+
+    # ========================================
+    # 11. Display six-panel visualization
+    # ========================================
+
     fig, axes = plt.subplots(
         2, 3,
-        figsize=(17, 10)
+        figsize=(18, 10)
     )
 
     axes[0, 0].imshow(image)
-    axes[0, 0].set_title("Endoscopic image")
+
+    axes[0, 0].set_title(
+        f"Endoscopic frame {frame_index + 1}"
+    )
 
     axes[0, 1].imshow(rendered)
-    axes[0, 1].set_title("Virtual CT camera")
 
-    axes[0, 2].imshow(depth, cmap="turbo")
-    axes[0, 2].set_title("CT depth map (mm)")
+    axes[0, 1].set_title(
+        "Tracking-derived CT view"
+    )
 
-    axes[1, 0].imshow(video_edges, cmap="gray")
-    axes[1, 0].set_title("Observed video edges")
+    depth_plot = axes[0, 2].imshow(
+        display_depth,
+        cmap="turbo"
+    )
 
-    axes[1, 1].imshow(ct_edges, cmap="gray")
-    axes[1, 1].set_title("Predicted CT contours")
+    axes[0, 2].set_title(
+        "CT depth map (mm)"
+    )
+
+    fig.colorbar(
+        depth_plot,
+        ax=axes[0, 2],
+        fraction=0.046,
+        pad=0.04
+    )
+
+    axes[1, 0].imshow(
+        video_edges,
+        cmap="gray"
+    )
+
+    axes[1, 0].set_title(
+        "Observed video edges"
+    )
+
+    axes[1, 1].imshow(
+        ct_edges,
+        cmap="gray"
+    )
+
+    axes[1, 1].set_title(
+        "Predicted CT contours"
+    )
 
     axes[1, 2].imshow(overlay)
-    axes[1, 2].set_title("Contour correspondence")
 
-    # Draw a subset of accepted correspondences
+    axes[1, 2].set_title(
+        "Tracking-guided correspondence"
+    )
+
+    # Draw a subset of accepted matches
     ids = np.flatnonzero(accepted)
 
-    stride = max(1, len(ids) // 200)
+    stride = max(
+        1,
+        len(ids) // 200
+    )
 
     for i in ids[::stride]:
 
@@ -309,27 +508,52 @@ def main():
     for ax in axes.ravel():
         ax.axis("off")
 
+    fig.suptitle(
+        f"{sequence} | Frame {frame_index + 1} | "
+        f"Match rate: {100 * accepted.mean():.1f}%",
+        fontsize=15
+    )
+
     plt.tight_layout()
 
-    output = Path("outputs/correspondence")
-    output.mkdir(parents=True, exist_ok=True)
+    # ========================================
+    # 12. Save experimental results
+    # ========================================
+
+    output = Path(
+        "outputs/tracked_correspondence"
+    )
+
+    output.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    name = f"{sequence}_{frame_index + 1}"
 
     fig.savefig(
-        output / "initial_correspondence.png",
+        output / f"{name}.png",
         dpi=200
     )
 
     np.savez_compressed(
-        output / "correspondence_data.npz",
+        output / f"{name}.npz",
+        timestamp=timestamp,
+        T_ct_camera=T_ct_camera,
+        camera_position=position,
+        rendered=rendered,
         depth=depth,
+        visible=visible_fov,
         ct_edges=ct_edges,
         video_edges=video_edges,
         projected_points=projected_points,
         matches=matches,
         errors=errors,
-        accepted=accepted,
-        camera=np.asarray(camera)
+        accepted=accepted
     )
+
+    print("\nResults saved to:")
+    print(output.resolve())
 
     plt.show()
 
