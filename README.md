@@ -45,6 +45,4 @@ Zhang, P., Shen, Y., Giraud, F., Cavalcanti, N. A., Pollefeys, M., Laux, C. J., 
 
 https://doi.org/10.1007/s11548-026-03625-z
 
-## Project Status
 
-Active research and development.
